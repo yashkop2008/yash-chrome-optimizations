@@ -520,3 +520,25 @@ li:hover .icon-btn,
   font-family: var(--font-mono);
   font-size: var(--t-xs);
 }
+
+/* Spotify */
+.copy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.uri {
+  overflow: hidden;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg);
+  font-size: var(--t-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+.prow-desc a {
+  color: var(--text-2);
+}

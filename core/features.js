@@ -109,6 +109,14 @@ export const FEATURES = [
     panel: 'features/canvas-todo/panel.js',
   },
   {
+    id: 'spotify',
+    group: 'new-tab',
+    name: 'Spotify',
+    summary: 'What’s playing, one quiet line in the corner of the new tab.',
+    enabled: true,
+    panel: 'features/spotify/panel.js',
+  },
+  {
     id: 'newtab-shortcuts',
     group: 'new-tab',
     name: 'Quiet shortcuts',

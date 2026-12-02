@@ -118,6 +118,45 @@ function buildRelease(dir) {
     if (!/_normandy_session=/.test(cookie)) return r.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ status: 'unauthenticated', errors: [{ message: 'user authorization required' }] }) })
     r.fulfill({ contentType: 'application/json', body: 'while(1);' + JSON.stringify(plannerItems) })
   })
+  // Fake Spotify: sign-in (PKCE, checked like Spotify does), tokens that expire, the player.
+  const spot = { challenge: '', access: '', refresh: '', playing: true, idle: false, premium: true, commands: [] }
+  const b64url = (buf) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  await ctx.route(/accounts\.spotify\.com/, async (r) => {
+    const u = new URL(r.request().url())
+    if (u.pathname === '/authorize') {
+      spot.challenge = u.searchParams.get('code_challenge')
+      const back = `${u.searchParams.get('redirect_uri')}?code=c1&state=${u.searchParams.get('state')}`
+      return r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ back }) })
+    }
+    const form = new URLSearchParams(r.request().postData() || '')
+    const grant = (access, refresh) => {
+      Object.assign(spot, { access, refresh })
+      return r.fulfill({ contentType: 'application/json', body: JSON.stringify({ access_token: access, token_type: 'Bearer', scope: 'user-read-currently-playing', expires_in: 3600, refresh_token: refresh }) })
+    }
+    if (form.get('grant_type') === 'authorization_code') {
+      const proof = b64url(require('crypto').createHash('sha256').update(form.get('code_verifier') || '').digest())
+      if (form.get('code') !== 'c1' || proof !== spot.challenge) return r.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"invalid_grant"}' })
+      return grant('a1', 'r1')
+    }
+    if (form.get('grant_type') === 'refresh_token' && form.get('refresh_token') === spot.refresh) return grant(spot.access === 'a1' ? 'a2' : 'a3', spot.refresh === 'r1' ? 'r2' : 'r3')
+    r.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"invalid_grant","error_description":"Invalid refresh token"}' })
+  })
+  await ctx.route(/api\.spotify\.com/, async (r) => {
+    const u = new URL(r.request().url())
+    const auth = (await r.request().allHeaders()).authorization || ''
+    if (auth !== `Bearer ${spot.access}`) return r.fulfill({ status: 401, contentType: 'application/json', body: '{"error":{"status":401,"message":"The access token expired"}}' })
+    if (u.pathname === '/v1/me/player/currently-playing') {
+      if (spot.idle) return r.fulfill({ status: 204, body: '' })
+      return r.fulfill({ contentType: 'application/json', body: JSON.stringify({
+        timestamp: Date.now(), progress_ms: 61000, is_playing: spot.playing, currently_playing_type: 'track',
+        item: { type: 'track', name: 'Redbone', uri: 'spotify:track:0wXuerDYiBnERgIpbb3JBR', duration_ms: 326933,
+          artists: [{ name: 'Childish Gambino', type: 'artist' }], album: { name: 'Awaken, My Love!', images: [] } },
+        actions: { disallows: { resuming: true } } }) })
+    }
+    spot.commands.push(`${r.request().method()} ${u.pathname}`)
+    if (!spot.premium) return r.fulfill({ status: 403, contentType: 'application/json', body: JSON.stringify({ error: { status: 403, message: 'Player command failed: Premium required', reason: 'PREMIUM_REQUIRED' } }) })
+    r.fulfill({ status: 204, body: '' })
+  })
   await ctx.route(/google\.com|bing\.com/, (r) => r.fulfill({ contentType: 'text/html', body: '<html><head><title>Search</title></head><body>results</body></html>' }))
   await ctx.route(/api\.github\.com/, (r) => {
     const u = new URL(r.request().url())
@@ -146,7 +185,7 @@ function buildRelease(dir) {
   await wait(800)
   ok('hub shows YouTube, and the paused Address bar group is gone', (await settings.locator('#groups .sec h2').allTextContents()).join('|') === 'Focus|YouTube|New tab' && !(await settings.locator('#address-bar').count()))
   ok('header is just the name, no logo', !(await settings.locator('.bar img').count()))
-  ok('hub has a switch per feature plus one per group', (await settings.locator('.row > .switch, .all .switch').count()) === 7 + 3)
+  ok('hub has a switch per feature plus one per group', (await settings.locator('.row > .switch, .all .switch').count()) === 8 + 3)
   const fish = await settings.evaluate(() => {
     const c = document.querySelector('.ocean')
     const px = c.getContext('2d').getImageData(1, c.height - 2, 1, 1).data
@@ -260,7 +299,7 @@ function buildRelease(dir) {
   /* gate back on, hub panels */
   await settings.evaluate(() => import('../core/settings.js').then((m) => m.setEnabled('youtube-gate', true)))
   await wait(900)
-  ok('hub shows a panel under each enabled feature that has one', (await settings.locator('.panel:not([hidden])').count()) === 6)
+  ok('hub shows a panel under each enabled feature that has one', (await settings.locator('.panel:not([hidden])').count()) === 7)
   ok('gate status shows in the Focus header', (await settings.textContent('#focus .status-text')) === 'Guarding')
   await settings.setViewportSize({ width: 1366, height: 2200 })
   await wait(300)
@@ -401,6 +440,76 @@ function buildRelease(dir) {
   ok('canvas: switched off, nothing in the corner', !todoOff.rows.length && !todoOff.quiet, JSON.stringify(todoOff))
   await settings.evaluate(() => import('../core/settings.js').then((m) => m.setEnabled('canvas-todo', true)))
   await settings.evaluate(() => chrome.storage.local.set({ ntNext: 0 })) // the creature checks start from the first
+
+  /* Spotify on the new tab */
+  await settings.evaluate(() => chrome.storage.local.remove('spotify'))
+  await settings.reload()
+  await wait(1200)
+  await settings.evaluate(() => document.querySelector('#new-tab .sec-toggle')?.click())
+  await wait(300)
+  const uri = await settings.textContent('[data-el=uri]')
+  ok('spotify: the hub shows the exact redirect URI to give Spotify', uri === `https://${id}.chromiumapp.org/`, uri)
+  // Chrome's sign-in window (launchWebAuthFlow) doesn't open under headless test runs, so it's
+  // stood in for: the real authorize URL still goes to the fake Spotify, which keeps the PKCE
+  // challenge and sends back where Spotify would redirect.
+  await settings.evaluate(() => {
+    Object.defineProperty(chrome.identity, 'launchWebAuthFlow', {
+      configurable: true,
+      value: async ({ url }) => (await (await fetch(url)).json()).back,
+    })
+  })
+  await settings.fill('[aria-label="Spotify Client ID"]', '0123456789abcdef0123456789abcdef')
+  await settings.click('[data-el=form] .btn-light')
+  await wait(2500)
+  const linked = await settings.evaluate(() => chrome.storage.local.get('spotify').then((s) => s.spotify || {}))
+  ok('spotify: Connect signs in once (PKCE) and keeps a refresh token', linked.refresh === 'r1' && linked.access === 'a1', JSON.stringify({ refresh: linked.refresh }))
+  ok('spotify: the hub then just says connected', (await settings.isVisible('[data-el=done]')) && !(await settings.isVisible('[data-el=setup]')))
+  const readSong = async (act) => {
+    const t = await ctx.newPage()
+    await t.goto('chrome://newtab/').catch(() => {})
+    await wait(1500)
+    if (act) await act(t)
+    const out = await t.evaluate(() => {
+      const np = document.querySelector('.np')
+      return { shown: !!np && !np.hidden, title: np?.querySelector('.np-title')?.textContent, by: np?.querySelector('.np-by')?.textContent, href: np?.querySelector('.np-text')?.getAttribute('href'), paused: np?.classList.contains('paused'), controls: !!np && !np.querySelector('.np-ctl')?.hidden }
+    })
+    await t.close()
+    return out
+  }
+  const song = await readSong()
+  ok('spotify: the new tab shows what’s playing', song.shown && song.title === 'Redbone' && song.by === 'Childish Gambino', JSON.stringify(song))
+  ok('spotify: the song opens in the Spotify app', song.href === 'spotify:track:0wXuerDYiBnERgIpbb3JBR', song.href)
+  await settings.evaluate(() => chrome.storage.local.get('spotify').then((s) => chrome.storage.local.set({ spotify: { ...s.spotify, expires: 0 } })))
+  const renewed = await readSong()
+  const afterRenew = await settings.evaluate(() => chrome.storage.local.get('spotify').then((s) => s.spotify))
+  ok('spotify: an expired token renews by itself', renewed.shown && afterRenew.access === 'a2' && afterRenew.refresh === 'r2', JSON.stringify({ shown: renewed.shown, refresh: afterRenew.refresh }))
+  spot.playing = false
+  const songPaused = await readSong()
+  ok('spotify: paused shows dimmed', songPaused.shown && songPaused.paused, JSON.stringify(songPaused))
+  spot.playing = true
+  spot.idle = true
+  const idle = await readSong()
+  ok('spotify: nothing playing, nothing shown', !idle.shown, JSON.stringify(idle))
+  spot.idle = false
+  await readSong(async (t) => {
+    await t.hover('.np')
+    await t.click('.np [data-c=next]')
+    await wait(800)
+  })
+  ok('spotify: skip works from the new tab', spot.commands.includes('POST /v1/me/player/next'), spot.commands.join(', '))
+  spot.premium = false
+  const free = await readSong(async (t) => {
+    await t.hover('.np')
+    await t.click('.np [data-c=toggle]')
+    await wait(800)
+  })
+  ok('spotify: without Premium the controls step aside', free.shown && !free.controls, JSON.stringify(free))
+  spot.premium = true
+  await settings.evaluate(() => import('../core/settings.js').then((m) => m.setEnabled('spotify', false)))
+  const spotOff = await readSong()
+  ok('spotify: switched off, nothing in the corner', !spotOff.shown, JSON.stringify(spotOff))
+  await settings.evaluate(() => import('../core/settings.js').then((m) => m.setEnabled('spotify', true)))
+  await settings.evaluate(() => chrome.storage.local.set({ ntNext: 0 }))
 
   /* new tab: rotating creatures and quiet shortcuts */
   const tabs = []
